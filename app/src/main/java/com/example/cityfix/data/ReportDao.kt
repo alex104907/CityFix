@@ -5,6 +5,8 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Update
+
 
 @Dao
 interface ReportDao {
@@ -14,6 +16,9 @@ interface ReportDao {
 
     @Insert
     suspend fun insert(report: ReportEntity)
+
+    @Update
+    suspend fun update(report: ReportEntity)
 
     @Query("UPDATE reports SET status = :newStatus WHERE id = :reportId")
     suspend fun updateStatus(
@@ -27,6 +32,7 @@ interface ReportDao {
     @Query("SELECT COUNT(*) FROM reports")
     suspend fun getCount(): Int
 }
+
 
 @Dao
 interface UserDao {

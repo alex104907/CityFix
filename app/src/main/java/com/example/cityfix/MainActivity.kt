@@ -102,6 +102,9 @@ fun CityFixApp(database: CityFixDatabase) {
     var selectedReport by remember {
         mutableStateOf<ReportEntity?>(null)
     }
+    var editingReport by remember {
+        mutableStateOf<ReportEntity?>(null)
+    }
 
     // Создаём тестовые учётные записи и восстанавливаем сессию.
     LaunchedEffect(database) {
@@ -293,35 +296,55 @@ fun CityFixApp(database: CityFixDatabase) {
                 .padding(padding)
         ) {
 
-            when (selectedTab) {
 
-                0 -> HomeScreen(
-                    reports = reports,
-                    canCreate = canCreate,
-                    onCreate = { selectedTab = 3 },
-                    onReportClick = { selectedReport = it }
-                )
+            if (editingReport != null) {
 
-                1 -> MapScreen(
-                    reports = reports,
-                    onReportClick = { report ->
-                        selectedReport = report
-                    }
-                )
+                CreateReportScreen(
+                    initialReport = editingReport,
+                    onCancel = {
+                        editingReport = null
+                    },
+                    onCreate = {
+                            title, category, description, address,
+                            photoPath, latitude, longitude ->
 
-                2 -> ReportsScreen(
-                    reports = reports,
-                    onReportClick = { selectedReport = it }
-                )
+                        scope.launch {
+                            val target = editingReport
 
-                3 -> {
-                    if (canCreate) {
-                        CreateReportScreen(
-                            onCreate = {
-                                    title, category, description, address,
-                                    photoPath, latitude, longitude ->
+                            if (target != null) {
+                                // Повторная проверка прав перед сохранением.
+                                val canEdit =
+                                    user.role == "USER" &&
+                                            target.authorUsername == user.username &&
+                                            target.status == "Новое"
 
-                                scope.launch {
+                                if (canEdit) {
+                                    val updatedReport = target.copy(
+                                        title = title,
+                                        category = category,
+                                        description = description,
+                                        address = address,
+                                        photoPath = photoPath,
+                                        latitude = latitude,
+                                        longitude = longitude
+                                    )
+
+                                    dao.update(updatedReport)
+
+                                    // Удаляем старую фотографию,
+                                    // если пользователь заменил или убрал её.
+                                    if (target.photoPath != photoPath) {
+                                        target.photoPath?.let {
+                                            File(it).delete()
+                                        }
+                                    }
+                                }
+
+                                editingReport = null
+
+                            } else {
+                                // Обычное создание нового обращения.
+                                if (user.role == "USER") {
                                     dao.insert(
                                         ReportEntity(
                                             title = title,
@@ -334,16 +357,72 @@ fun CityFixApp(database: CityFixDatabase) {
                                             authorUsername = user.username
                                         )
                                     )
-
-                                    reports.clear()
-                                    reports.addAll(dao.getAll())
-
-                                    selectedTab = 2
                                 }
                             }
-                        )
-                    } else {
-                        selectedTab = 0
+
+                            reports.clear()
+                            reports.addAll(dao.getAll())
+
+                            selectedTab = 2
+                        }
+                    }
+                )
+
+            } else {
+
+                when (selectedTab) {
+
+                    0 -> HomeScreen(
+                        reports = reports,
+                        canCreate = canCreate,
+                        onCreate = { selectedTab = 3 },
+                        onReportClick = { selectedReport = it }
+                    )
+
+                    1 -> MapScreen(
+                        reports = reports,
+                        onReportClick = { report ->
+                            selectedReport = report
+                        }
+                    )
+
+                    2 -> ReportsScreen(
+                        reports = reports,
+                        currentUsername = user.username,
+                        onReportClick = { selectedReport = it }
+                    )
+
+                    3 -> {
+                        if (canCreate) {
+                            CreateReportScreen(
+                                onCreate = {
+                                        title, category, description, address,
+                                        photoPath, latitude, longitude ->
+
+                                    scope.launch {
+                                        dao.insert(
+                                            ReportEntity(
+                                                title = title,
+                                                category = category,
+                                                description = description,
+                                                address = address,
+                                                photoPath = photoPath,
+                                                latitude = latitude,
+                                                longitude = longitude,
+                                                authorUsername = user.username
+                                            )
+                                        )
+
+                                        reports.clear()
+                                        reports.addAll(dao.getAll())
+
+                                        selectedTab = 2
+                                    }
+                                }
+                            )
+                        } else {
+                            selectedTab = 0
+                        }
                     }
                 }
             }
@@ -351,22 +430,41 @@ fun CityFixApp(database: CityFixDatabase) {
     }
 
     // Окно подробностей обращения.
+
     selectedReport?.let { report ->
+
+        val canEdit =
+            user.role == "USER" &&
+                    report.authorUsername == user.username &&
+                    report.status == "Новое"
+
+        val canDelete = isDispatcher || canEdit
 
         ReportDetailsDialog(
             report = report,
             canManage = isDispatcher,
+            canEdit = canEdit,
+            canDelete = canDelete,
 
             onDismiss = {
                 selectedReport = null
             },
 
+            onEdit = {
+                if (canEdit) {
+                    editingReport = report
+                    selectedReport = null
+                }
+            },
+
             onStatusChange = { newStatus ->
                 scope.launch {
-                    dao.updateStatus(report.id, newStatus)
+                    if (isDispatcher) {
+                        dao.updateStatus(report.id, newStatus)
 
-                    reports.clear()
-                    reports.addAll(dao.getAll())
+                        reports.clear()
+                        reports.addAll(dao.getAll())
+                    }
 
                     selectedReport = null
                 }
@@ -374,10 +472,16 @@ fun CityFixApp(database: CityFixDatabase) {
 
             onDelete = {
                 scope.launch {
-                    dao.delete(report.id)
+                    if (canDelete) {
+                        dao.delete(report.id)
 
-                    reports.clear()
-                    reports.addAll(dao.getAll())
+                        report.photoPath?.let {
+                            File(it).delete()
+                        }
+
+                        reports.clear()
+                        reports.addAll(dao.getAll())
+                    }
 
                     selectedReport = null
                 }
@@ -676,34 +780,211 @@ fun StatCard(
     }
 }
 
+
 @Composable
 fun ReportsScreen(
     reports: List<ReportEntity>,
+    currentUsername: String,
     onReportClick: (ReportEntity) -> Unit
 ) {
+    var selectedScope by remember(currentUsername) {
+        mutableStateOf("Все")
+    }
+
+    var selectedCategory by remember(currentUsername) {
+        mutableStateOf("Все категории")
+    }
+
+    var selectedSort by remember(currentUsername) {
+        mutableStateOf("Сначала новые")
+    }
+
+    var categoryExpanded by remember { mutableStateOf(false) }
+    var sortExpanded by remember { mutableStateOf(false) }
+
+    val categories = listOf(
+        "Все категории",
+        "Дороги",
+        "Освещение",
+        "Мусор",
+        "Благоустройство",
+        "Транспорт",
+        "ЖКХ",
+        "Другое"
+    )
+
+    // Фильтрация и сортировка обращений.
+    val filteredReports = reports
+        .filter { report ->
+            selectedScope == "Все" ||
+                    report.authorUsername == currentUsername
+        }
+        .filter { report ->
+            selectedCategory == "Все категории" ||
+                    report.category == selectedCategory
+        }
+        .let { list ->
+            if (selectedSort == "Сначала новые") {
+                list.sortedByDescending { it.id }
+            } else {
+                list.sortedBy { it.id }
+            }
+        }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Background)
-            .padding(20.dp)
+            .padding(horizontal = 20.dp, vertical = 16.dp)
     ) {
+
         Text(
             "Обращения",
             fontSize = 26.sp,
             fontWeight = FontWeight.Bold,
             color = Dark
         )
+
         Text(
-            "Все зарегистрированные городские проблемы",
+            "Просмотр и поиск городских проблем",
             color = Color.Gray,
             modifier = Modifier.padding(top = 5.dp, bottom = 16.dp)
         )
 
-        if (reports.isEmpty()) {
-            Text("Обращений пока нет")
+        // Переключение между всеми и собственными обращениями.
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = selectedScope == "Все",
+                onClick = { selectedScope = "Все" },
+                label = { Text("Все обращения") }
+            )
+
+            FilterChip(
+                selected = selectedScope == "Мои",
+                onClick = { selectedScope = "Мои" },
+                label = { Text("Только мои") }
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Фильтр по категории.
+        Text(
+            "Категория",
+            fontWeight = FontWeight.SemiBold,
+            color = Dark,
+            fontSize = 14.sp
+        )
+
+        Box {
+            OutlinedButton(
+                onClick = { categoryExpanded = true },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(selectedCategory)
+                Spacer(Modifier.weight(1f))
+                Text("⌄")
+            }
+
+            DropdownMenu(
+                expanded = categoryExpanded,
+                onDismissRequest = { categoryExpanded = false }
+            ) {
+                categories.forEach { category ->
+                    DropdownMenuItem(
+                        text = { Text(category) },
+                        onClick = {
+                            selectedCategory = category
+                            categoryExpanded = false
+                        }
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Сортировка по времени добавления.
+        Text(
+            "Порядок добавления",
+            fontWeight = FontWeight.SemiBold,
+            color = Dark,
+            fontSize = 14.sp
+        )
+
+        Box {
+            OutlinedButton(
+                onClick = { sortExpanded = true },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(selectedSort)
+                Spacer(Modifier.weight(1f))
+                Text("⌄")
+            }
+
+            DropdownMenu(
+                expanded = sortExpanded,
+                onDismissRequest = { sortExpanded = false }
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Сначала новые") },
+                    onClick = {
+                        selectedSort = "Сначала новые"
+                        sortExpanded = false
+                    }
+                )
+
+                DropdownMenuItem(
+                    text = { Text("Сначала старые") },
+                    onClick = {
+                        selectedSort = "Сначала старые"
+                        sortExpanded = false
+                    }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Text(
+            "Найдено обращений: ${filteredReports.size}",
+            color = Color.Gray,
+            fontSize = 13.sp
+        )
+
+        Spacer(Modifier.height(8.dp))
+
+        // Результаты фильтрации.
+        if (filteredReports.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (selectedScope == "Мои") {
+                        "У тебя пока нет обращений с такими параметрами."
+                    } else {
+                        "Обращений с такими параметрами не найдено."
+                    },
+                    color = Color.Gray
+                )
+            }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(reports) { report ->
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items(
+                    items = filteredReports,
+                    key = { it.id }
+                ) { report ->
                     ReportCard(report) {
                         onReportClick(report)
                     }
@@ -712,6 +993,7 @@ fun ReportsScreen(
         }
     }
 }
+
 
 @Composable
 fun ReportCard(
@@ -795,29 +1077,51 @@ fun StatusBadge(status: String) {
     }
 }
 
+
 @Composable
 fun CreateReportScreen(
+    initialReport: ReportEntity? = null,
+    onCancel: () -> Unit = {},
     onCreate: (
         String, String, String, String, String?,
         Double?, Double?
     ) -> Unit
 ) {
+
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var title by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-    var address by remember { mutableStateOf("") }
-    var category by remember { mutableStateOf("Дороги") }
+    var title by remember(initialReport?.id) {
+        mutableStateOf(initialReport?.title ?: "")
+    }
+
+    var description by remember(initialReport?.id) {
+        mutableStateOf(initialReport?.description ?: "")
+    }
+
+    var address by remember(initialReport?.id) {
+        mutableStateOf(initialReport?.address ?: "")
+    }
+
+    var category by remember(initialReport?.id) {
+        mutableStateOf(initialReport?.category ?: "Дороги")
+    }
     var expanded by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf(false) }
 
-    var photoPath by remember { mutableStateOf<String?>(null) }
+    var photoPath by remember(initialReport?.id) {
+        mutableStateOf(initialReport?.photoPath)
+    }
     var pendingCameraPath by remember { mutableStateOf<String?>(null) }
     var photoError by remember { mutableStateOf<String?>(null) }
 
-    var latitude by remember { mutableStateOf<Double?>(null) }
-    var longitude by remember { mutableStateOf<Double?>(null) }
+    var latitude by remember(initialReport?.id) {
+        mutableStateOf(initialReport?.latitude)
+    }
+
+    var longitude by remember(initialReport?.id) {
+        mutableStateOf(initialReport?.longitude)
+    }
 
     var locationLoading by remember { mutableStateOf(false) }
     var locationMessage by remember { mutableStateOf<String?>(null) }
@@ -947,14 +1251,22 @@ fun CreateReportScreen(
 
         item {
             Text(
-                "Новое обращение",
+                if (initialReport == null) {
+                    "Новое обращение"
+                } else {
+                    "Редактирование обращения"
+                },
                 fontSize = 26.sp,
                 fontWeight = FontWeight.Bold,
                 color = Dark
             )
 
             Text(
-                "Опиши проблему, и мы добавим её в список.",
+                if (initialReport == null) {
+                    "Опиши проблему, и мы добавим её в список."
+                } else {
+                    "Измени необходимые данные обращения."
+                },
                 color = Color.Gray,
                 modifier = Modifier.padding(top = 5.dp)
             )
@@ -1216,7 +1528,12 @@ fun CreateReportScreen(
 
                 TextButton(
                     onClick = {
-                        File(path).delete()
+                        // При редактировании старый файл удалим
+                        // только после успешного сохранения изменений.
+                        if (initialReport == null) {
+                            File(path).delete()
+                        }
+
                         photoPath = null
                     }
                 ) {
@@ -1236,6 +1553,7 @@ fun CreateReportScreen(
             }
         }
 
+
         item {
             if (error) {
                 Text(
@@ -1243,6 +1561,25 @@ fun CreateReportScreen(
                     color = Red,
                     fontSize = 13.sp
                 )
+            }
+
+            if (initialReport != null) {
+                OutlinedButton(
+                    onClick = {
+                        // Убираем новую фотографию, если отменили редактирование.
+                        if (photoPath != initialReport.photoPath) {
+                            photoPath?.let {
+                                File(it).delete()
+                            }
+                        }
+
+                        onCancel()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(15.dp)
+                ) {
+                    Text("Отмена")
+                }
             }
 
             Button(
@@ -1271,12 +1608,17 @@ fun CreateReportScreen(
                 shape = RoundedCornerShape(15.dp)
             ) {
                 Text(
-                    "Отправить обращение",
+                    if (initialReport == null) {
+                        "Отправить обращение"
+                    } else {
+                        "Сохранить изменения"
+                    },
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
         }
+
     }
 
     if (showMapPicker) {
@@ -1329,11 +1671,15 @@ fun PhotoPreview(path: String) {
     }
 }
 
+
 @Composable
 fun ReportDetailsDialog(
     report: ReportEntity,
     canManage: Boolean,
+    canEdit: Boolean,
+    canDelete: Boolean,
     onDismiss: () -> Unit,
+    onEdit: () -> Unit,
     onStatusChange: (String) -> Unit,
     onDelete: () -> Unit
 ) {
@@ -1345,6 +1691,10 @@ fun ReportDetailsDialog(
         "Решено",
         "Отклонено"
     )
+
+    var showDeleteConfirmation by remember(report.id) {
+        mutableStateOf(false)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1374,6 +1724,22 @@ fun ReportDetailsDialog(
 
                 report.photoPath?.let { path ->
                     PhotoPreview(path)
+                }
+
+                if (canEdit) {
+                    Divider()
+
+                    Text(
+                        "Управление обращением",
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Button(
+                        onClick = onEdit,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("✎ Редактировать")
+                    }
                 }
 
                 if (canManage) {
@@ -1412,8 +1778,12 @@ fun ReportDetailsDialog(
         },
 
         dismissButton = {
-            if (canManage) {
-                TextButton(onClick = onDelete) {
+            if (canDelete) {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirmation = true
+                    }
+                ) {
                     Text(
                         "Удалить",
                         color = Red
@@ -1422,7 +1792,51 @@ fun ReportDetailsDialog(
             }
         }
     )
+
+    // Дополнительное подтверждение удаления.
+    if (showDeleteConfirmation) {
+        AlertDialog(
+            onDismissRequest = {
+                showDeleteConfirmation = false
+            },
+
+            title = {
+                Text("Удалить обращение?")
+            },
+
+            text = {
+                Text(
+                    "Обращение «${report.title}» будет удалено без возможности восстановления."
+                )
+            },
+
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirmation = false
+                        onDelete()
+                    }
+                ) {
+                    Text(
+                        "Да, удалить",
+                        color = Red
+                    )
+                }
+            },
+
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirmation = false
+                    }
+                ) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
 }
+
 private suspend fun copyPhotoToInternalStorage(
     context: Context,
     uri: Uri
